@@ -17,9 +17,9 @@ def model_dir():
 class Model:
     def __init__(self, path=None):
         path = path or model_dir()
-        # два потока: остальные ядра остаются игре
+        # три потока: одно ядро остаётся игре и системе
         self.engine = ctranslate2.Translator(path, device="cpu", compute_type="int8",
-                                             inter_threads=1, intra_threads=2)
+                                             inter_threads=1, intra_threads=max(1, min(3, (os.cpu_count() or 2) - 1)))
         # модель читается из памяти: путь с русскими буквами не помеха
         self.source = self._spm(os.path.join(path, "source.spm"))
         self.target = self._spm(os.path.join(path, "target.spm"))
@@ -48,6 +48,7 @@ class Translator:
         self.wanted = []
         self.error = ""
         self.ready = False
+        self.last_time = 0.0
         self.event = threading.Event()
         threading.Thread(target=self._run, daemon=True).start()
 
@@ -61,6 +62,7 @@ class Translator:
     def _run(self):
         try:
             model = Model()
+            model.translate("Hello.")  # прогрев: первая фраза не будет медленной
         except Exception as error:
             self.error = f"Не удалось загрузить модель: {error}"
             return
@@ -75,7 +77,9 @@ class Translator:
                 try:
                     if len(self.cache) > 3000:
                         self.cache.clear()
+                    started = time.time()
                     self.cache[text] = model.translate(text)
+                    self.last_time = time.time() - started
                 except Exception as error:
                     self.error = f"Ошибка перевода: {error}"
                     self.cache[text] = text

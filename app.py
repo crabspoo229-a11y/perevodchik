@@ -35,8 +35,8 @@ from winocr import recognize_pil_sync
 from offline import Model, Translator
 from text_blocks import group_blocks
 
-INTERVAL = 1.0         # пауза между проверками экрана, секунды
-MAX_SIDE = 2000        # предельный размер картинки для распознавания
+INTERVAL = 0.3         # пауза между проверками экрана, секунды
+MAX_SIDE = 1600        # предельный размер картинки для распознавания
 KEY_COLOR = "#010203"  # этот цвет окна полностью прозрачен
 OCR_HELP = ("Нет английского распознавания текста. PowerShell от администратора: "
             'Add-WindowsCapability -Online -Name "Language.OCR~~~en-US~0.0.1.0"')
@@ -57,7 +57,8 @@ def changed(old, new):
 
 
 def recognize(img):
-    scale = min(1.5, MAX_SIDE / max(img.size))
+    # увеличиваем только маленькие области: большая картинка распознаётся долго
+    scale = min(1.5 if max(img.size) < 900 else 1.0, MAX_SIDE / max(img.size))
     img = img.resize((max(1, round(img.width * scale)), max(1, round(img.height * scale))),
                      Image.BILINEAR)
     return group_blocks(recognize_pil_sync(img, "en")["lines"], scale)
@@ -95,6 +96,7 @@ class App:
         self.shown = None
         self.keys_down = set()
         self.ocr_error = ""
+        self.ocr_time = 0.0
         self.translator = Translator()
 
         self.root.update()
@@ -240,7 +242,9 @@ class App:
                     if version == last_version and not single and not changed(last_image, small):
                         continue
                     last_image, last_version = small, version
+                    started = time.time()
                     blocks = recognize(img)
+                    self.ocr_time = time.time() - started
                     for block in blocks:
                         b = block["box"]
                         block["box"] = [b[0] + left, b[1] + top, b[2] + left, b[3] + top]
@@ -282,7 +286,9 @@ class App:
             self.draw()
         self.status.configure(text=(
             self.ocr_error or self.translator.error
-            or ("Готов" if self.translator.ready else "Загружаю переводчик…"))[:200])
+            or (f"Готов. Распознавание {self.ocr_time:.1f} с, "
+                f"перевод фразы {self.translator.last_time:.1f} с"
+                if self.translator.ready else "Загружаю переводчик…"))[:200])
         ctypes.windll.user32.SetWindowPos(self.hwnd, -1, 0, 0, 0, 0, 0x13)
         self.root.after(80, self.tick)
 
@@ -367,8 +373,6 @@ if __name__ == "__main__":
     ctypes.windll.kernel32.CreateMutexW(None, False, "PerevodchikEnRu")
     if ctypes.windll.kernel32.GetLastError() == 183:
         sys.exit(0)  # уже запущен
-    # ниже обычного приоритета: игра важнее
-    ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x4000)
     try:
         App().root.mainloop()
     except Exception:

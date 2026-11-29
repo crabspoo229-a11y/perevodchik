@@ -7,6 +7,7 @@ Ctrl+Shift+S  перевести один раз (в режиме "только 
 Ctrl+Shift+Q  выход
 """
 import ctypes
+import faulthandler
 import os
 import sys
 import threading
@@ -314,37 +315,47 @@ class App:
 
 def selftest(report):
     """Проверка собранного exe на сервере сборки: модель, OCR, окна."""
-    lines = []
+    log = open(report, "w", encoding="utf-8", buffering=1)
+    # если что-то зависнет, в журнал попадёт место зависания
+    faulthandler.dump_traceback_later(150, exit=True, file=log)
+
+    def note(text):
+        log.write(text + "\n")
+        log.flush()
+
+    # окно с сообщением на сервере некому закрыть
+    messagebox.showerror = lambda title, text: note(f"messagebox: {text}")
     code = 0
     try:
+        note("start")
         started = time.time()
         model = Model()
+        note("model loaded")
         for text in ["The door is locked.", "NEW GAME", "You need to find the key. Be careful!"]:
             result = model.translate(text)
-            lines.append(f"{text} -> {result}")
+            note(f"{text} -> {result}")
             assert any("а" <= c <= "я" for c in result.lower()), "нет русского текста"
-        lines.append(f"translation ok, {time.time() - started:.1f} s")
+        note(f"translation ok, {time.time() - started:.1f} s")
         try:
             img = Image.new("RGB", (900, 200), "black")
             ImageDraw.Draw(img).text((40, 70), "The door is locked.", fill="white",
                                      font=ImageFont.truetype("arial.ttf", 40))
-            found = [b["text"] for b in recognize(img)]
-            lines.append(f"ocr: {found}")
+            note(f"ocr: {[b['text'] for b in recognize(img)]}")
         except AssertionError:
-            lines.append("ocr: на сервере нет английского OCR, не проверено")
+            note("ocr: на сервере нет английского OCR, не проверено")
+        note("gui start")
         app = App()
         app.full = True
         app.reset()
+        note("gui created")
         app.root.after(8000, app.root.quit)
         app.root.mainloop()
         assert app.translator.ready, app.translator.error
-        lines.append(f"gui ok, ocr_error={app.ocr_error!r}")
-        app.root.destroy()
+        note(f"gui ok, ocr_error={app.ocr_error!r}")
     except BaseException:
-        lines.append(traceback.format_exc())
+        note(traceback.format_exc())
         code = 1
-    with open(report, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
+    log.close()
     os._exit(code)
 
 

@@ -31,9 +31,10 @@ jobs:
         shell: pwsh
         run: |
           $p = Start-Process dist/Perevodchik.exe -ArgumentList "--selftest","selftest.txt" -PassThru
-          if (-not $p.WaitForExit(240000)) { $p.Kill(); throw "selftest timeout" }
-          Get-Content selftest.txt -Encoding utf8
-          if ($p.ExitCode -ne 0) { throw "selftest failed" }
+          $done = $p.WaitForExit(240000)
+          if (Test-Path selftest.txt) { Get-Content selftest.txt -Encoding utf8 }
+          if (-not $done) { taskkill /F /T /PID $p.Id; throw "selftest timeout" }
+          if ($p.ExitCode -ne 0) { throw "selftest failed: $($p.ExitCode)" }
       - name: Publish release
         shell: bash
         env:

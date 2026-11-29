@@ -24,16 +24,17 @@ jobs:
         shell: bash
         run: |
           python -m pip install -r requirements.txt pyinstaller
-          python -m PyInstaller --noconfirm --onefile --noconsole --name Perevodchik \
+          python -m PyInstaller --noconfirm --onefile --console --name Perevodchik \
             --add-data "model;model" --collect-all winrt --collect-all ctranslate2 \
             --hidden-import winocr --exclude-module torch --exclude-module transformers app.py
       - name: Self-test exe
         shell: pwsh
         run: |
-          $p = Start-Process dist/Perevodchik.exe -ArgumentList "--selftest","selftest.txt" -PassThru
+          $p = Start-Process dist/Perevodchik.exe -ArgumentList "--selftest","selftest.txt" -PassThru -NoNewWindow -RedirectStandardOutput out.log -RedirectStandardError err.log
           $done = $p.WaitForExit(240000)
-          if (Test-Path selftest.txt) { Get-Content selftest.txt -Encoding utf8 }
-          if (-not $done) { taskkill /F /T /PID $p.Id; throw "selftest timeout" }
+          if (-not $done) { taskkill /F /T /PID $p.Id }
+          foreach ($f in "out.log","err.log","selftest.txt") { if (Test-Path $f) { "=== $f"; Get-Content $f -Encoding utf8 } }
+          if (-not $done) { throw "selftest timeout" }
           if ($p.ExitCode -ne 0) { throw "selftest failed: $($p.ExitCode)" }
       - name: Publish release
         shell: bash

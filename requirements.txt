@@ -1,0 +1,5 @@
+ctranslate2<5
+sentencepiece
+mss
+pillow
+winocr

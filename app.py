@@ -1,0 +1,364 @@
+"""Офлайн-переводчик экрана EN -> RU для игр (Windows 10 2004+ / 11).
+
+Ctrl+Shift+T  включить/выключить
+Ctrl+Shift+A  выбрать область
+Ctrl+Shift+F  весь экран / область
+Ctrl+Shift+S  перевести один раз (в режиме "только по клавише")
+Ctrl+Shift+Q  выход
+"""
+import ctypes
+import os
+import sys
+import threading
+import time
+import traceback
+
+# в exe без консоли stdout отсутствует, а библиотеки могут в него писать
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w")
+
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+except Exception:
+    pass
+
+import tkinter as tk
+from tkinter import messagebox
+
+import mss
+from PIL import Image, ImageChops, ImageDraw, ImageFont
+from winocr import recognize_pil_sync
+
+from offline import Model, Translator
+from text_blocks import group_blocks
+
+INTERVAL = 1.0         # пауза между проверками экрана, секунды
+MAX_SIDE = 2000        # предельный размер картинки для распознавания
+KEY_COLOR = "#010203"  # этот цвет окна полностью прозрачен
+OCR_HELP = ("Нет английского распознавания текста. PowerShell от администратора: "
+            'Add-WindowsCapability -Online -Name "Language.OCR~~~en-US~0.0.1.0"')
+
+
+def default_area(screen):
+    """Нижняя часть экрана, где обычно идут субтитры и диалоги."""
+    w, h = screen["width"], screen["height"]
+    return (w // 8, h * 6 // 10, w * 7 // 8, h * 97 // 100)
+
+
+def changed(old, new):
+    """Заметно ли изменилась картинка (чтобы не распознавать одно и то же)."""
+    if old is None or old.size != new.size:
+        return True
+    diff = ImageChops.difference(old, new).histogram()
+    return sum(diff[25:]) > new.width * new.height * 0.002
+
+
+def recognize(img):
+    scale = min(1.5, MAX_SIDE / max(img.size))
+    img = img.resize((max(1, round(img.width * scale)), max(1, round(img.height * scale))),
+                     Image.BILINEAR)
+    return group_blocks(recognize_pil_sync(img, "en")["lines"], scale)
+
+
+def exclude_from_capture(window):
+    user32 = ctypes.windll.user32
+    hwnd = user32.GetAncestor(window.winfo_id(), 2)
+    return hwnd, user32.SetWindowDisplayAffinity(hwnd, 0x11)
+
+
+class App:
+    def __init__(self):
+        self.root = tk.Tk()
+        with mss.mss() as sct:
+            self.screen = dict(sct.monitors[1])  # основной монитор
+        self.geometry = "{width}x{height}+{left}+{top}".format(**self.screen)
+        self.root.overrideredirect(True)
+        self.root.geometry(self.geometry)
+        self.root.attributes("-topmost", True)
+        self.root.attributes("-transparentcolor", KEY_COLOR)
+        self.canvas = tk.Canvas(self.root, bg=KEY_COLOR, highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True)
+
+        self.enabled = True
+        self.full = False
+        self.area = default_area(self.screen)
+        self.manual = tk.BooleanVar(value=False)
+        self.manual_flag = False      # копия для фонового потока
+        self.single = False
+        self.selecting = False
+        self.version = 0
+        self.result = None
+        self.blocks = []
+        self.shown = None
+        self.keys_down = set()
+        self.ocr_error = ""
+        self.translator = Translator()
+
+        self.root.update()
+        self.setup_overlay()
+        self.create_menu()
+        threading.Thread(target=self.worker, daemon=True).start()
+        self.root.after(80, self.tick)
+
+    def setup_overlay(self):
+        """Окно пропускает клики и не попадает в снимки экрана."""
+        user32 = ctypes.windll.user32
+        self.hwnd, ok = exclude_from_capture(self.root)
+        style = user32.GetWindowLongW(self.hwnd, -20)
+        # layered | transparent | toolwindow | noactivate
+        user32.SetWindowLongW(self.hwnd, -20, style | 0x80000 | 0x20 | 0x80 | 0x08000000)
+        if not ok:
+            messagebox.showerror("Переводчик", "Нужна Windows 10 версии 2004 или новее.")
+            sys.exit(1)
+
+    def create_menu(self):
+        menu = self.menu = tk.Toplevel(self.root)
+        menu.title("Переводчик EN → RU")
+        menu.geometry("+40+40")
+        menu.resizable(False, False)
+        menu.attributes("-topmost", True)
+        menu.protocol("WM_DELETE_WINDOW", self.root.destroy)
+        self.toggle_btn = tk.Button(menu, font=("Segoe UI", 14), fg="white", command=self.toggle)
+        self.toggle_btn.pack(fill="x", padx=12, pady=(12, 6))
+        self.mode_btn = tk.Button(menu, command=self.toggle_full)
+        self.mode_btn.pack(fill="x", padx=12)
+        tk.Button(menu, text="Выбрать область", command=self.select_area).pack(
+            fill="x", padx=12, pady=6)
+        tk.Checkbutton(menu, text="Только по клавише (меньше нагрузка)",
+                       variable=self.manual, command=self.reset).pack()
+        tk.Button(menu, text="Выход", command=self.root.destroy).pack(fill="x", padx=12, pady=6)
+        tk.Label(menu, justify="left", text=(
+            "Ctrl+Shift+T — вкл/выкл\nCtrl+Shift+A — выбрать область\n"
+            "Ctrl+Shift+F — весь экран / область\nCtrl+Shift+S — перевести один раз\n"
+            "Ctrl+Shift+Q — выход")).pack()
+        self.status = tk.Label(menu, fg="gray", wraplength=300, width=42, height=3)
+        self.status.pack(pady=4)
+        self.update_buttons()
+        menu.update()
+        exclude_from_capture(menu)
+
+    def update_buttons(self):
+        self.toggle_btn.configure(
+            text="Перевод ВКЛЮЧЁН" if self.enabled else "Перевод ВЫКЛЮЧЕН",
+            bg="#2e7d32" if self.enabled else "#8e2424")
+        self.mode_btn.configure(
+            text="Режим: весь экран" if self.full else "Режим: область (быстрее)")
+
+    def reset(self):
+        self.manual_flag = self.manual.get()
+        self.version += 1
+        self.single = False
+        self.result = None
+        self.blocks = []
+        self.shown = None
+        self.translator.request([])
+        self.canvas.delete("all")
+        self.update_buttons()
+
+    def toggle(self):
+        self.enabled = not self.enabled
+        self.reset()
+
+    def toggle_full(self):
+        self.full = not self.full
+        self.reset()
+
+    def current_area(self):
+        if self.full:
+            return (0, 0, self.screen["width"], self.screen["height"])
+        return self.area
+
+    def select_area(self):
+        if self.selecting:
+            return
+        self.selecting = True
+        self.reset()
+        top = tk.Toplevel(self.root)
+        top.overrideredirect(True)
+        top.geometry(self.geometry)
+        top.attributes("-alpha", 0.3)
+        top.attributes("-topmost", True)
+        canvas = tk.Canvas(top, cursor="cross", bg="black", highlightthickness=0)
+        canvas.pack(fill="both", expand=True)
+        start = []
+
+        def close():
+            self.selecting = False
+            top.destroy()
+            self.reset()
+
+        def press(e):
+            start[:] = [e.x, e.y, canvas.create_rectangle(e.x, e.y, e.x, e.y,
+                                                          outline="red", width=3)]
+
+        def drag(e):
+            if start:
+                canvas.coords(start[2], start[0], start[1], e.x, e.y)
+
+        def release(e):
+            if not start:
+                return
+            x1, x2 = sorted((start[0], e.x))
+            y1, y2 = sorted((start[1], e.y))
+            if x2 - x1 >= 60 and y2 - y1 >= 30:
+                self.area = (max(0, x1), max(0, y1), min(self.screen["width"], x2),
+                             min(self.screen["height"], y2))
+                self.full = False
+            close()
+
+        canvas.bind("<ButtonPress-1>", press)
+        canvas.bind("<B1-Motion>", drag)
+        canvas.bind("<ButtonRelease-1>", release)
+        top.bind("<Escape>", lambda e: close())
+        top.focus_force()
+
+    def worker(self):
+        last_image, last_version = None, -1
+        with mss.mss() as sct:
+            while True:
+                single = self.single
+                if not single:
+                    time.sleep(INTERVAL)
+                    single = self.single
+                version = self.version
+                if (not self.enabled or self.selecting
+                        or (self.manual_flag and not single)):
+                    time.sleep(0.1)
+                    continue
+                self.single = False
+                try:
+                    left, top, right, bottom = self.current_area()
+                    shot = sct.grab({"left": self.screen["left"] + left,
+                                     "top": self.screen["top"] + top,
+                                     "width": right - left, "height": bottom - top})
+                    img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+                    small = img.convert("L").resize((max(1, img.width // 4),
+                                                     max(1, img.height // 4)))
+                    if version == last_version and not single and not changed(last_image, small):
+                        continue
+                    last_image, last_version = small, version
+                    blocks = recognize(img)
+                    for block in blocks:
+                        b = block["box"]
+                        block["box"] = [b[0] + left, b[1] + top, b[2] + left, b[3] + top]
+                    self.result = (version, blocks)
+                    self.ocr_error = ""
+                except AssertionError:
+                    self.ocr_error = OCR_HELP
+                    time.sleep(5)
+                except Exception as error:
+                    self.ocr_error = f"Ошибка распознавания: {error!r}"
+                    time.sleep(3)
+
+    def pressed(self, key):
+        """True один раз при нажатии Ctrl+Shift+клавиша (работает и в игре)."""
+        state = ctypes.windll.user32.GetAsyncKeyState
+        down = all(state(k) & 0x8000 for k in (0x11, 0x10, ord(key)))
+        first = down and key not in self.keys_down
+        (self.keys_down.add if down else self.keys_down.discard)(key)
+        return first
+
+    def tick(self):
+        if self.pressed("Q"):
+            self.root.destroy()
+            return
+        if self.pressed("T"):
+            self.toggle()
+        if self.pressed("F"):
+            self.toggle_full()
+        if self.pressed("A"):
+            self.select_area()
+        if self.pressed("S") and self.enabled:
+            self.single = True
+
+        result, self.result = self.result, None
+        if result and result[0] == self.version and self.enabled:
+            self.blocks = result[1]
+            self.translator.request(b["text"] for b in self.blocks)
+        if self.enabled and not self.selecting:
+            self.draw()
+        self.status.configure(text=(
+            self.ocr_error or self.translator.error
+            or ("Готов" if self.translator.ready else "Загружаю переводчик…"))[:200])
+        ctypes.windll.user32.SetWindowPos(self.hwnd, -1, 0, 0, 0, 0, 0x13)
+        self.root.after(80, self.tick)
+
+    def draw(self):
+        items = []
+        for block in self.blocks:
+            text = self.translator.get(block["text"])
+            if text:
+                box = tuple(round(v / 4) * 4 for v in block["box"])
+                items.append((box, text, round(block["line_height"])))
+        if items == self.shown:
+            return
+        self.shown = items
+        self.canvas.delete("all")
+        for (left, top, right, bottom), text, line_height in items:
+            size = max(11, min(48, round(line_height * 1.05)))
+            width = max(right - left, 60)
+            while True:
+                item = self.canvas.create_text(left, top, text=text, width=width, anchor="nw",
+                                               fill="white", font=("Segoe UI", -size))
+                x1, y1, x2, y2 = self.canvas.bbox(item)
+                if y2 - y1 <= (bottom - top) * 1.3 or size <= 11:
+                    break
+                self.canvas.delete(item)
+                size -= 1
+            back = self.canvas.create_rectangle(left - 3, top - 2, max(x2, right) + 3,
+                                                max(y2, bottom) + 2, fill="#101010", outline="")
+            self.canvas.tag_lower(back, item)
+
+
+def selftest(report):
+    """Проверка собранного exe на сервере сборки: модель, OCR, окна."""
+    lines = []
+    code = 0
+    try:
+        started = time.time()
+        model = Model()
+        for text in ["The door is locked.", "NEW GAME", "You need to find the key. Be careful!"]:
+            result = model.translate(text)
+            lines.append(f"{text} -> {result}")
+            assert any("а" <= c <= "я" for c in result.lower()), "нет русского текста"
+        lines.append(f"translation ok, {time.time() - started:.1f} s")
+        try:
+            img = Image.new("RGB", (900, 200), "black")
+            ImageDraw.Draw(img).text((40, 70), "The door is locked.", fill="white",
+                                     font=ImageFont.truetype("arial.ttf", 40))
+            found = [b["text"] for b in recognize(img)]
+            lines.append(f"ocr: {found}")
+        except AssertionError:
+            lines.append("ocr: на сервере нет английского OCR, не проверено")
+        app = App()
+        app.full = True
+        app.reset()
+        app.root.after(8000, app.root.quit)
+        app.root.mainloop()
+        assert app.translator.ready, app.translator.error
+        lines.append(f"gui ok, ocr_error={app.ocr_error!r}")
+        app.root.destroy()
+    except BaseException:
+        lines.append(traceback.format_exc())
+        code = 1
+    with open(report, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    os._exit(code)
+
+
+if __name__ == "__main__":
+    if sys.platform != "win32":
+        sys.exit("Только для Windows.")
+    if len(sys.argv) > 2 and sys.argv[1] == "--selftest":
+        selftest(sys.argv[2])
+    ctypes.windll.kernel32.CreateMutexW(None, False, "PerevodchikEnRu")
+    if ctypes.windll.kernel32.GetLastError() == 183:
+        sys.exit(0)  # уже запущен
+    # ниже обычного приоритета: игра важнее
+    ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x4000)
+    try:
+        App().root.mainloop()
+    except Exception:
+        messagebox.showerror("Переводчик", traceback.format_exc()[-1500:])

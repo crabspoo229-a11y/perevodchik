@@ -25,7 +25,7 @@ jobs:
         run: |
           python -m pip install -r requirements.txt pyinstaller
           python -m PyInstaller --noconfirm --onefile --console --name Perevodchik \
-            --add-data "model;model" --collect-all winrt --collect-all ctranslate2 \
+            --add-data "model;model" --collect-all winrt --collect-all ctranslate2 --collect-all sentencepiece \
             --hidden-import winocr --exclude-module torch --exclude-module transformers app.py
       - name: Self-test exe
         shell: pwsh

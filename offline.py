@@ -15,6 +15,8 @@ def model_dir():
 
 
 class Model:
+    beam = 4
+
     def __init__(self, path=None):
         path = path or model_dir()
         # три потока: одно ядро остаётся игре и системе
@@ -30,12 +32,13 @@ class Model:
             return sentencepiece.SentencePieceProcessor(model_proto=f.read())
 
     def translate(self, text):
+        text = re.sub(r"(?<!\w)\|(?!\w)", "I", text)  # частая ошибка OCR
         # надписи ЗАГЛАВНЫМИ модель переводит заметно хуже
         if text.isupper():
             text = text.capitalize()
         parts = [p for p in re.split(r"(?<=[.!?])\s+", text) if p]
         tokens = [self.source.encode(p, out_type=str)[:200] + ["</s>"] for p in parts]
-        results = self.engine.translate_batch(tokens, beam_size=1, max_decoding_length=256,
+        results = self.engine.translate_batch(tokens, beam_size=self.beam, max_decoding_length=256,
                                               repetition_penalty=1.2)
         return " ".join(self.target.decode(r.hypotheses[0]) for r in results)
 
@@ -45,6 +48,7 @@ class Translator:
 
     def __init__(self):
         self.cache = {}
+        self.beam = 4
         self.wanted = []
         self.error = ""
         self.ready = False
@@ -78,6 +82,7 @@ class Translator:
                     if len(self.cache) > 3000:
                         self.cache.clear()
                     started = time.time()
+                    model.beam = self.beam
                     self.cache[text] = model.translate(text)
                     self.last_time = time.time() - started
                 except Exception as error:

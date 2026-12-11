@@ -36,7 +36,7 @@ from offline import Model, Translator
 from text_blocks import group_blocks
 
 INTERVAL = 0.3         # пауза между проверками экрана, секунды
-MAX_SIDE = 1600        # предельный размер картинки для распознавания
+MAX_SIDE = 2400        # предельный размер картинки для распознавания
 KEY_COLOR = "#010203"  # этот цвет окна полностью прозрачен
 OCR_HELP = ("Нет английского распознавания текста. PowerShell от администратора: "
             'Add-WindowsCapability -Online -Name "Language.OCR~~~en-US~0.0.1.0"')
@@ -56,12 +56,53 @@ def changed(old, new):
     return sum(diff[25:]) > new.width * new.height * 0.002
 
 
-def recognize(img):
-    # увеличиваем только маленькие области: большая картинка распознаётся долго
-    scale = min(1.5 if max(img.size) < 900 else 1.0, MAX_SIDE / max(img.size))
-    img = img.resize((max(1, round(img.width * scale)), max(1, round(img.height * scale))),
-                     Image.BILINEAR)
-    return group_blocks(recognize_pil_sync(img, "en")["lines"], scale)
+def sample_colors(img, box):
+    """Цвет фона и текста под надписью, чтобы перевод выглядел как оригинал."""
+    left, top, right, bottom = (int(v) for v in box)
+    crop = img.crop((max(0, left - 2), max(0, top - 1), min(img.width, right + 2),
+                     min(img.height, bottom + 1)))
+    colors = crop.getcolors(maxcolors=crop.width * crop.height + 1) or []
+    if not colors:
+        return "#101010", "#ffffff"
+    groups = {}
+    for count, (r, g, b) in colors:
+        key = (r >> 4, g >> 4, b >> 4)
+        n, sr, sg, sb = groups.get(key, (0, 0, 0, 0))
+        groups[key] = (n + count, sr + r * count, sg + g * count, sb + b * count)
+    n, sr, sg, sb = max(groups.values())
+    bg = (sr // n, sg // n, sb // n)
+    # текст: самые далёкие от фона цвета (верхняя четверть по расстоянию)
+    far = sorted(((abs(r - bg[0]) + abs(g - bg[1]) + abs(b - bg[2]), count, (r, g, b))
+                  for count, (r, g, b) in colors), reverse=True)
+    total, take, acc = sum(c for c in (x[1] for x in far)), 0, [0, 0, 0]
+    for dist, count, (r, g, b) in far:
+        if dist < 90 or take > total * 0.25:
+            break
+        take += count
+        acc[0] += r * count
+        acc[1] += g * count
+        acc[2] += b * count
+    if take:
+        fg = tuple(v // take for v in acc)
+    else:
+        fg = (255, 255, 255) if sum(bg) < 384 else (0, 0, 0)
+    return "#%02x%02x%02x" % bg, "#%02x%02x%02x" % fg
+
+
+def recognize(img, accurate=True):
+    longest = max(img.size)
+    if accurate:
+        # мелкий текст Windows OCR читает заметно лучше после увеличения
+        scale = 2.0 if longest < 1000 else 1.5 if longest < 1400 else 1.0
+    else:
+        scale = 1.5 if longest < 900 else 1.0
+    scale = min(scale, MAX_SIDE / longest)
+    small = img.resize((max(1, round(img.width * scale)), max(1, round(img.height * scale))),
+                       Image.LANCZOS if accurate else Image.BILINEAR)
+    blocks = group_blocks(recognize_pil_sync(small, "en")["lines"], scale)
+    for block in blocks:
+        block["bg"], block["fg"] = sample_colors(img, block["box"])
+    return blocks
 
 
 def exclude_from_capture(window):
@@ -88,6 +129,8 @@ class App:
         self.area = default_area(self.screen)
         self.manual = tk.BooleanVar(value=False)
         self.manual_flag = False      # копия для фонового потока
+        self.accurate = tk.BooleanVar(value=True)
+        self.accurate_flag = True
         self.single = False
         self.selecting = False
         self.version = 0
@@ -131,6 +174,13 @@ class App:
             fill="x", padx=12, pady=6)
         tk.Checkbutton(menu, text="Только по клавише (меньше нагрузка)",
                        variable=self.manual, command=self.reset).pack()
+        tk.Checkbutton(menu, text="Повышенная точность (медленнее)",
+                       variable=self.accurate, command=self.reset).pack()
+        tk.Label(menu, text="Непрозрачность перевода").pack()
+        self.opacity = tk.Scale(menu, from_=40, to=100, orient="horizontal",
+                                command=self.set_opacity)
+        self.opacity.set(100)
+        self.opacity.pack(fill="x", padx=12)
         tk.Button(menu, text="Выход", command=self.root.destroy).pack(fill="x", padx=12, pady=6)
         tk.Label(menu, justify="left", text=(
             "Ctrl+Shift+T — вкл/выкл\nCtrl+Shift+A — выбрать область\n"
@@ -149,8 +199,14 @@ class App:
         self.mode_btn.configure(
             text="Режим: весь экран" if self.full else "Режим: область (быстрее)")
 
+    def set_opacity(self, value):
+        self.root.attributes("-alpha", int(value) / 100)
+
     def reset(self):
         self.manual_flag = self.manual.get()
+        self.accurate_flag = self.accurate.get()
+        self.translator.beam = 4 if self.accurate_flag else 1
+        self.translator.cache.clear()
         self.version += 1
         self.single = False
         self.result = None
@@ -243,7 +299,7 @@ class App:
                         continue
                     last_image, last_version = small, version
                     started = time.time()
-                    blocks = recognize(img)
+                    blocks = recognize(img, self.accurate_flag)
                     self.ocr_time = time.time() - started
                     for block in blocks:
                         b = block["box"]
@@ -297,25 +353,27 @@ class App:
         for block in self.blocks:
             text = self.translator.get(block["text"])
             if text:
-                box = tuple(round(v / 4) * 4 for v in block["box"])
-                items.append((box, text, round(block["line_height"])))
+                box = tuple(round(v / 2) * 2 for v in block["box"])
+                items.append((box, text, round(block["line_height"]), block["bg"], block["fg"]))
         if items == self.shown:
             return
         self.shown = items
         self.canvas.delete("all")
-        for (left, top, right, bottom), text, line_height in items:
-            size = max(11, min(48, round(line_height * 1.05)))
+        for (left, top, right, bottom), text, line_height, bg, fg in items:
             width = max(right - left, 60)
+            height = bottom - top
+            size = max(9, min(60, round(line_height * 0.95)))
             while True:
                 item = self.canvas.create_text(left, top, text=text, width=width, anchor="nw",
-                                               fill="white", font=("Segoe UI", -size))
+                                               fill=fg, font=("Segoe UI", -size))
                 x1, y1, x2, y2 = self.canvas.bbox(item)
-                if y2 - y1 <= (bottom - top) * 1.3 or size <= 11:
+                # русский текст длиннее английского: уменьшаем шрифт, пока не влезет в место оригинала
+                if y2 - y1 <= height * 1.12 or size <= 9:
                     break
                 self.canvas.delete(item)
                 size -= 1
-            back = self.canvas.create_rectangle(left - 3, top - 2, max(x2, right) + 3,
-                                                max(y2, bottom) + 2, fill="#101010", outline="")
+            back = self.canvas.create_rectangle(left - 2, top - 1, max(x2, right) + 2,
+                                                max(y2, bottom) + 1, fill=bg, outline="")
             self.canvas.tag_lower(back, item)
 
 
@@ -349,6 +407,11 @@ def selftest(report):
             note(f"ocr: {[b['text'] for b in recognize(img)]}")
         except AssertionError:
             note("ocr: на сервере нет английского OCR, не проверено")
+        sample = Image.new("RGB", (200, 60), (20, 30, 60))
+        ImageDraw.Draw(sample).rectangle((20, 20, 180, 40), fill=(240, 240, 200))
+        bg, fg = sample_colors(sample, (10, 10, 190, 50))
+        note(f"colors: bg={bg} fg={fg}")
+        assert bg == "#141e3c" and fg[1:3] > "c0", "цвета определены неверно"
         note("gui start")
         app = App()
         app.full = True
